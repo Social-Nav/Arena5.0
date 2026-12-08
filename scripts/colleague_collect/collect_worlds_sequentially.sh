@@ -434,7 +434,7 @@ import os
 import re
 import sys
 
-base = sys.argv[1]
+base = os.path.join(sys.argv[1], "data")
 indices = set()
 if os.path.isdir(base):
     for name in os.listdir(base):
@@ -456,6 +456,7 @@ PY
             --robot "$ROBOT"
             --scenarios "${world_scenarios[@]}"
             --episode-base "$episode_base"
+            --episode-data-dir "$DATA_ROOT/$world/data"
             --episode-map-file "$episode_map_file"
             --skip-rviz-check
             --ready-timeout "$READY_TIMEOUT"

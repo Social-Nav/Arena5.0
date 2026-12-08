@@ -8,7 +8,7 @@ This script does not launch Arena/Isaac. Start Arena manually with
 For each scenario it:
   1. sets /task_generator_node parameter ``task.scenario.file``
   2. calls /task_generator_node/reset_task
-  3. waits for the Nav2 NavigateToPose terminal status
+  3. waits for the complete scenario route's terminal status (not a yielding subgoal)
   4. waits for /data_logger/episode_saved when navigation succeeds
 
 Failed / canceled episodes are discarded by the Isaac data logger; this script
@@ -33,7 +33,7 @@ import rclpy
 from action_msgs.msg import GoalStatus, GoalStatusArray
 from rcl_interfaces.msg import Parameter, ParameterType, ParameterValue
 from rcl_interfaces.srv import SetParameters
-from std_msgs.msg import Empty, Int16
+from std_msgs.msg import Empty, Int8, Int16
 from std_srvs.srv import Empty as EmptySrv
 from std_srvs.srv import Trigger
 from goal_epoch import GoalEpoch  # Bundled next to this script; no Arena patch required.
@@ -104,6 +104,9 @@ class BatchCollector:
         self.node = rclpy.create_node("arena_batch_collect_scenarios")
         self.goal_epoch = GoalEpoch()
         self.last_nav_status: Optional[int] = None
+        self.last_route_status: Optional[int] = None
+        self._waiting_for_reset = False
+        self._route_epoch_active = False
         self.seen_running_after_reset = False
         self.episode_saved_count = 0
         self.task_reset_count = -1
@@ -130,6 +133,12 @@ class BatchCollector:
             GoalStatusArray,
             nav_status_topic,
             self._on_nav_status,
+            10,
+        )
+        self.node.create_subscription(
+            Int8,
+            f"{args.task_node}/{args.robot}/route_status",
+            self._on_route_status,
             10,
         )
         self.node.create_subscription(
@@ -191,11 +200,14 @@ class BatchCollector:
             if not self.seen_running_after_reset:
                 self.nav_started_at = time.monotonic()
             self.seen_running_after_reset = True
-        elif (
-            status in TERMINAL
-            and self.seen_running_after_reset
-            and self.nav_terminal_at is None
-        ):
+
+    def _on_route_status(self, msg: Int8) -> None:
+        # RobotManager suppresses yielding subgoals and intermediate waypoints.
+        # Ignore cancellation from the previous route while reset is in flight.
+        if not self._route_epoch_active or msg.data not in TERMINAL:
+            return
+        self.last_route_status = msg.data
+        if self.nav_terminal_at is None:
             self.nav_terminal_at = time.monotonic()
 
     def _on_episode_saved(self, _msg: Empty) -> None:
@@ -203,6 +215,11 @@ class BatchCollector:
         self.episode_saved_at = time.monotonic()
 
     def _on_task_reset(self, msg: Int16) -> None:
+        if self._waiting_for_reset and msg.data != self.task_reset_count:
+            self.last_route_status = None
+            self.nav_terminal_at = None
+            self._route_epoch_active = True
+            self._waiting_for_reset = False
         self.task_reset_count = msg.data
 
     def spin_until(self, predicate, timeout_s: float, label: str) -> bool:
@@ -358,11 +375,15 @@ class BatchCollector:
         self.attempt_started_at = time.monotonic()
         self.seen_running_after_reset = False
         self.last_nav_status = None
+        self.last_route_status = None
+        self._route_epoch_active = False
+        self._waiting_for_reset = True
         self.nav_started_at = None
         self.nav_terminal_at = None
         self.episode_saved_at = None
         saved_before = self.episode_saved_count
         reset_before = self.task_reset_count
+        self._episode_indices_before = self._saved_episode_indices()
 
         print(f"  setting task.scenario.file={scenario}")
         self.set_scenario(scenario)
@@ -382,30 +403,17 @@ class BatchCollector:
         if not reset_acknowledged:
             raise RuntimeError("Reset did not publish a successful task_reset event")
 
-        print("  waiting for Nav2 terminal status...")
-
-        def terminal_after_running() -> bool:
-            if self.last_nav_status is None:
-                return False
-            if self.last_nav_status in RUNNING:
-                return False
-            if self.last_nav_status in TERMINAL:
-                # Avoid immediately consuming a stale terminal status from the
-                # previous goal. Prefer seeing running first, but allow terminal
-                # after a short grace period for very short scenarios.
-                return self.seen_running_after_reset
-            return False
-
+        print("  waiting for complete scenario route status...")
         ok = self.spin_until(
-            terminal_after_running,
+            lambda: self.last_route_status in TERMINAL,
             self.args.nav_timeout,
-            "waiting for Nav2 succeeded/aborted/canceled",
+            "waiting for route succeeded/aborted/canceled",
         )
-        status = self.last_nav_status if ok and self.last_nav_status is not None else -1
+        status = self.last_route_status if ok and self.last_route_status is not None else -1
 
         if status != GoalStatus.STATUS_SUCCEEDED:
             print(f"  result: not saved, nav status={status}")
-        return self._episode_result(status=status, saved=False, saved_before=saved_before)
+            return self._episode_result(status=status, saved=False, saved_before=saved_before)
 
         print("  Nav2 succeeded. Waiting for /data_logger/episode_saved...")
         saved = self.spin_until(
@@ -435,10 +443,31 @@ class BatchCollector:
             attempt_finished_at=time.monotonic(),
         )
 
+    def _saved_episode_indices(self) -> set[int]:
+        if not self.args.episode_data_dir:
+            return set()
+        return {
+            int(path.stem.removeprefix("episode_"))
+            for path in Path(self.args.episode_data_dir).glob("episode_*.json")
+            if path.stem.removeprefix("episode_").isdigit()
+        }
+
     def _record_episode_map(self, scenario: str, result: EpisodeResult) -> None:
         if self.episode_map_file is None:
             return
         episode_index = self.args.episode_base + result.saved_before
+        if self.args.episode_data_dir:
+            # Use the file created by this attempt, not the largest old index.
+            # One collector/logger must own this directory; concurrent conversion
+            # or recording is unsupported and must not silently corrupt the map.
+            indices = self._saved_episode_indices() - self._episode_indices_before
+            if len(indices) != 1:
+                raise RuntimeError(
+                    "Expected exactly one new episode JSON after episode_saved; "
+                    f"found {sorted(indices)}. Do not record or postprocess this "
+                    "world concurrently."
+                )
+            episode_index = indices.pop()
         self.episode_map_file.parent.mkdir(parents=True, exist_ok=True)
         with self.episode_map_file.open("a", encoding="utf-8") as stream:
             stream.write(f"{scenario}\t{episode_index}\n")
@@ -654,6 +683,10 @@ def parse_args() -> argparse.Namespace:
         type=int,
         default=0,
         help="Episode index of the first episode saved during this batch run.",
+    )
+    parser.add_argument(
+        "--episode-data-dir",
+        help="World data/ directory; read the actual saved episode index from disk.",
     )
     parser.add_argument(
         "--episode-map-file",
